@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   StyleSheet,
   Text,
@@ -15,6 +15,32 @@ import { BleManager, Device, Characteristic } from 'react-native-ble-plx';
 const SERVICE_UUID = "12345678-1234-5678-9abc-123456789abc";
 const COMMAND_CHAR_UUID = "87654321-4321-8765-cba9-876543210abc";
 const STATUS_CHAR_UUID = "11111111-2222-3333-4444-555555555555";
+
+// Game types
+type GameMode = 'reactive' | 'memory' | 'competitive' | 'cascade' | 'colorMatch';
+type AppScreen = 'connection' | 'gameSelection' | 'debug' | 'settings';
+
+interface GameSettings {
+  mode: GameMode;
+  rounds: number;
+  players: number;
+  difficulty: 'easy' | 'medium' | 'hard' | 'expert';
+}
+
+interface MemoryGame {
+  sequence: number[];
+  playerSequence: number[];
+  currentStep: number;
+  showingSequence: boolean;
+}
+
+interface CompetitiveGame {
+  player1Score: number;
+  player2Score: number;
+  currentPlayer: 1 | 2;
+  player1Color: string;
+  player2Color: string;
+}
 
 interface SportsPod {
   id: number;
@@ -40,7 +66,7 @@ interface WorkoutSession {
 
 interface ReactiveTraining {
   isActive: boolean;
-  round: number;
+  round: number; // Current round number (1-indexed, 1 = first round, 2 = second round, etc.)
   totalRounds: number;
   currentTargetId?: number;
   successCount: number;
@@ -49,9 +75,44 @@ interface ReactiveTraining {
   lastReactionTime?: number;
   totalReactionTime: number;
   startTime?: number;
+  // Pre-generated deterministic activation order of pod IDs to avoid repeats/"skips"
+  sequence?: number[];
 }
 
 export default function App() {
+  // Timing presets for different difficulty levels
+  const difficultySettings = {
+    easy: { timeout: 1200, roundDelay: 2000, rounds: 10 },
+    medium: { timeout: 800, roundDelay: 1500, rounds: 15 },
+    hard: { timeout: 600, roundDelay: 1000, rounds: 20 },
+    expert: { timeout: 400, roundDelay: 800, rounds: 25 }
+  };
+
+  // Configuration constants - dynamically adjustable via BLE, no firmware upload needed!
+  const [roundDelayMs, setRoundDelayMs] = useState(1500); // Delay between rounds - gives time to prepare
+  const [tapTimeoutMs, setTapTimeoutMs] = useState(800);  // How long pod stays lit - sent via BLE to ESP32
+  
+  // Game mode state
+  const [gameSettings, setGameSettings] = useState<GameSettings>({
+    mode: 'reactive',
+    rounds: 15,  // Better workout length - not too short, not too long
+    players: 1,
+    difficulty: 'medium'
+  });
+  const [memoryGame, setMemoryGame] = useState<MemoryGame>({
+    sequence: [],
+    playerSequence: [],
+    currentStep: 0,
+    showingSequence: false
+  });
+  const [competitiveGame, setCompetitiveGame] = useState<CompetitiveGame>({
+    player1Score: 0,
+    player2Score: 0,
+    currentPlayer: 1,
+    player1Color: '#FF0000', // Red
+    player2Color: '#0000FF'  // Blue
+  });
+  
   const [bleManager] = useState(new BleManager());
   const [isScanning, setIsScanning] = useState(false);
   const [pods, setPods] = useState<SportsPod[]>([]);
@@ -66,13 +127,28 @@ export default function App() {
 
   const [reactiveTraining, setReactiveTraining] = useState<ReactiveTraining>({
     isActive: false,
-    round: 0,
+    round: 0, // 0 = not started, 1 = first round, 2 = second round, etc.
     totalRounds: 10,
     successCount: 0,
     missedCount: 0,
     averageReactionTime: 0,
     totalReactionTime: 0,
+    sequence: [],
   });
+
+  const [currentTimeout, setCurrentTimeout] = useState<NodeJS.Timeout | null>(null);
+  const [debugMode, setDebugMode] = useState(false);
+  const [currentScreen, setCurrentScreen] = useState<AppScreen>('connection');
+  const processingResultRef = useRef(false);
+
+  // Function to apply difficulty presets - adjusts timing without firmware upload!
+  const applyDifficultyPreset = (difficulty: 'easy' | 'medium' | 'hard' | 'expert') => {
+    const preset = difficultySettings[difficulty];
+    setTapTimeoutMs(preset.timeout);
+    setRoundDelayMs(preset.roundDelay);
+    setGameSettings(prev => ({ ...prev, difficulty, rounds: preset.rounds }));
+    console.log(`Applied ${difficulty} preset: ${preset.timeout}ms timeout, ${preset.roundDelay}ms delay, ${preset.rounds} rounds`);
+  };
 
   useEffect(() => {
     const requestPermissions = async () => {
@@ -90,6 +166,35 @@ export default function App() {
       bleManager.destroy();
     };
   }, []);
+
+  // Workout timer effect
+  useEffect(() => {
+    let interval: NodeJS.Timeout;
+    
+    if (workoutSession.isActive && workoutSession.startTime) {
+      interval = setInterval(() => {
+        const elapsed = Math.floor((Date.now() - workoutSession.startTime!) / 1000);
+        setWorkoutSession(prev => ({ ...prev, duration: elapsed }));
+      }, 1000);
+    }
+    
+    return () => {
+      if (interval) clearInterval(interval);
+    };
+  }, [workoutSession.isActive, workoutSession.startTime]);
+
+    // Reactive training trigger effect
+  useEffect(() => {
+    if (reactiveTraining.isActive && reactiveTraining.round < reactiveTraining.totalRounds) {
+      console.log('Reactive training is active, round:', reactiveTraining.round);
+      
+      // Start first round only when round is 0 and we're not already processing
+      if (reactiveTraining.round === 0 && !processingResultRef.current) {
+        console.log('Starting first round...');
+        activateRandomPod();
+      }
+    }
+  }, [reactiveTraining.isActive, reactiveTraining.round]);
 
     const startScan = () => {
     if (isScanning) return;
@@ -153,6 +258,9 @@ export default function App() {
             try {
               const data = JSON.parse(atob(characteristic.value));
               console.log('Received status:', data);
+              if (data.type === 'tap_result') {
+                console.log('🎯 TAP RESULT RECEIVED:', data);
+              }
               updatePodStatus(device.id, data);
             } catch (e) {
               console.error('Parse error:', e);
@@ -160,9 +268,11 @@ export default function App() {
           }
         });
         
-        // Extract device ID from name
+        // Extract device ID from name - simple and reliable
         const deviceIdMatch = device.name?.match(/WorkoutDevice_(\d+)/);
-        const deviceId = deviceIdMatch ? parseInt(deviceIdMatch[1]) : pods.length + 1;
+        const deviceId = deviceIdMatch ? parseInt(deviceIdMatch[1]) : Math.floor(Math.random() * 1000) + 100;
+        
+        console.log(`Device ID: ${deviceId} from name: ${device.name}`);
         
         const sportsPod: SportsPod = {
           id: deviceId,
@@ -175,12 +285,17 @@ export default function App() {
         };
         
         setPods(prev => {
+          console.log(`Adding/updating pod ${deviceId}. Current pods:`, prev.map(p => ({id: p.id, name: p.name, deviceId: p.device.id})));
+          
+          // Find existing pod by device Bluetooth ID
           const existing = prev.find(d => d.device.id === device.id);
           if (existing) {
+            console.log(`🔄 Updating existing pod with device.id ${device.id}`);
             return prev.map(d => d.device.id === device.id ? sportsPod : d);
-          } else {
-            return [...prev, sportsPod];
-          }
+          } 
+          
+          console.log(`✅ Adding new pod ${deviceId} with device.id ${device.id}`);
+          return [...prev, sportsPod];
         });        setConnectedCount(prev => prev + 1);
         
         // Request device status
@@ -205,6 +320,7 @@ export default function App() {
   const updatePodStatus = (deviceId: string, status: any) => {
     // Handle tap results for reactive training
     if (status.type === 'tap_result') {
+      console.log('🚀 CALLING handleTapResult with:', status);
       handleTapResult(status);
       return;
     }
@@ -233,140 +349,125 @@ export default function App() {
   };
 
   const handleTapResult = (result: any) => {
-    if (!reactiveTraining.isActive) return;
+    console.log('=== handleTapResult called ===');
+    console.log('result:', result);
+    console.log('result.success:', result.success);
+    console.log('result.source:', result.source || 'ESP32'); // Track source of result
+    console.log('reactiveTraining.isActive:', reactiveTraining.isActive);
+    console.log('Current reactive training state:', reactiveTraining);
+    console.log('processingResultRef.current:', processingResultRef.current);
+    console.log('Expected device ID:', reactiveTraining.currentTargetId, 'Result device ID:', result.device_id);
+    
+    // Only check if we've completed all rounds - ESP32 only sends tap results during workouts
+    if (reactiveTraining.round > reactiveTraining.totalRounds) {
+      console.log('❌ WORKOUT COMPLETE - ignoring tap result');
+      return;
+    }
+
+    // Only process results from the currently targeted pod (if we have a target set)
+    if (reactiveTraining.currentTargetId && result.device_id !== reactiveTraining.currentTargetId) {
+      console.log('❌ RESULT FROM WRONG DEVICE - ignoring tap result from device', result.device_id);
+      return;
+    }
+
+    // Prevent duplicate processing for the same round
+    if (processingResultRef.current) {
+      console.log('❌ ALREADY PROCESSING A RESULT - ignoring duplicate');
+      return;
+    }
+
+    processingResultRef.current = true;
+
+    // Clear the safety fallback timeout since we got a real result from ESP32
+    if (currentTimeout) {
+      clearTimeout(currentTimeout);
+      setCurrentTimeout(null);
+      console.log('🔄 Cleared safety fallback timeout - ESP32 result received');
+    } else {
+      console.log('🔄 No timeout to clear (timeout was null)');
+    }
 
     setReactiveTraining(prev => {
-      const newSuccessCount = result.success ? prev.successCount + 1 : prev.successCount;
-      const newMissedCount = result.success ? prev.missedCount : prev.missedCount + 1;
+      console.log('📊 UPDATING REACTIVE TRAINING STATE');
+      console.log('Previous state:', prev);
+      console.log('Previous successCount:', prev.successCount);
+      console.log('Previous missedCount:', prev.missedCount);
+      console.log('Total processed so far:', prev.successCount + prev.missedCount);
+      
+      const newSuccessCount = result.success === true ? prev.successCount + 1 : prev.successCount;
+      const newMissedCount = result.success === true ? prev.missedCount : prev.missedCount + 1;
       const newTotalReactionTime = result.success ? prev.totalReactionTime + result.reaction_time : prev.totalReactionTime;
       const newAverageReactionTime = newSuccessCount > 0 ? newTotalReactionTime / newSuccessCount : 0;
 
-      return {
-        ...prev,
-        successCount: newSuccessCount,
-        missedCount: newMissedCount,
-        totalReactionTime: newTotalReactionTime,
-        averageReactionTime: Math.round(newAverageReactionTime),
-        lastReactionTime: result.success ? result.reaction_time : undefined,
-      };
+      console.log('New successCount:', newSuccessCount);
+      console.log('New missedCount:', newMissedCount);
+      console.log(`✅ Round ${prev.round} completed. Success: ${result.success}, New totals: ${newSuccessCount}/${prev.totalRounds}`);
+
+      // Check if workout is complete
+      console.log(`Checking completion: prev.round=${prev.round}, prev.totalRounds=${prev.totalRounds}, condition=${prev.round >= prev.totalRounds}`);
+      console.log(`Also checking by count: ${newSuccessCount + newMissedCount} >= ${prev.totalRounds} = ${newSuccessCount + newMissedCount >= prev.totalRounds}`);
+      
+      if (newSuccessCount + newMissedCount >= prev.totalRounds) {
+        console.log('Workout complete!');
+        
+        // Clear any pending timeouts immediately
+        if (currentTimeout) {
+          clearTimeout(currentTimeout);
+          setCurrentTimeout(null);
+          console.log('Cleared pending timeout on workout completion');
+        }
+        
+        // End workout session immediately to prevent further processing
+        setTimeout(() => {
+          setWorkoutSession(prevSession => ({ ...prevSession, isActive: false }));
+          setReactiveTraining(prevReactive => ({ ...prevReactive, isActive: false }));
+        }, 100); // Very short delay to ensure state update happens
+        
+        // Show completion alert only once using a flag
+        if (!processingResultRef.current) {
+          processingResultRef.current = true; // Use this as a "completion shown" flag
+          Alert.alert(
+            'Workout Complete!', 
+            `Great job! ${newSuccessCount}/${prev.totalRounds} hits with ${Math.round(newAverageReactionTime)}ms average reaction time.`
+          );
+        }
+        
+        // Return final state for completed workout
+        return {
+          ...prev,
+          successCount: newSuccessCount,
+          missedCount: newMissedCount,
+          totalReactionTime: newTotalReactionTime,
+          averageReactionTime: Math.round(newAverageReactionTime),
+          lastReactionTime: result.success ? result.reaction_time : undefined,
+          currentTargetId: undefined,
+        };
+      } else {
+        // Continue to next round
+        console.log(`Scheduling next round in ${roundDelayMs}ms...`);
+        const nextTimeout = setTimeout(() => {
+          console.log('Timeout triggered, calling activateRandomPod...');
+          activateRandomPod();
+        }, roundDelayMs); // Configurable delay between rounds
+        setCurrentTimeout(nextTimeout);
+        
+        // Reset processing flag immediately after queuing state update
+        processingResultRef.current = false;
+        
+        // Return continuing state
+        return {
+          ...prev,
+          successCount: newSuccessCount,
+          missedCount: newMissedCount,
+          totalReactionTime: newTotalReactionTime,
+          averageReactionTime: Math.round(newAverageReactionTime),
+          lastReactionTime: result.success ? result.reaction_time : undefined,
+          currentTargetId: undefined, // Clear the current target
+        };
+      }
     });
 
     console.log(`Tap result: ${result.success ? 'SUCCESS' : 'MISSED'} - ${result.reaction_time}ms`);
-  };
-
-  const connectToDevice = async (device: Device) => {
-    try {
-      console.log(`Connecting to ${device.name}...`);
-      
-      const connectedDevice = await device.connect();
-      console.log(`Connected to ${device.name}`);
-      
-      await connectedDevice.discoverAllServicesAndCharacteristics();
-      
-      const services = await connectedDevice.services();
-      console.log(`Found ${services.length} services on ${device.name}`);
-      
-      let commandChar: Characteristic | undefined;
-      let statusChar: Characteristic | undefined;
-      
-      for (const service of services) {
-        if (service.uuid.toLowerCase() === SERVICE_UUID.toLowerCase()) {
-          const characteristics = await service.characteristics();
-          console.log(`Found ${characteristics.length} characteristics in service`);
-          
-          for (const char of characteristics) {
-            console.log(`Characteristic: ${char.uuid}`);
-            if (char.uuid.toLowerCase() === COMMAND_CHAR_UUID.toLowerCase()) {
-              commandChar = char;
-              console.log('Found command characteristic');
-            } else if (char.uuid.toLowerCase() === STATUS_CHAR_UUID.toLowerCase()) {
-              statusChar = char;
-              console.log('Found status characteristic');
-              
-              // Subscribe to status notifications
-              await char.monitor((error, characteristic) => {
-                if (error) {
-                  console.error('Monitor error:', error);
-                  return;
-                }
-                if (characteristic?.value) {
-                  const data = atob(characteristic.value);
-                  console.log(`Status from ${device.name}:`, data);
-                  try {
-                    const status = JSON.parse(data);
-                    updatePodStatus(device.id, status);
-                  } catch (e) {
-                    console.log('Non-JSON status:', data);
-                  }
-                }
-              });
-            }
-          }
-          break;
-        }
-      }
-      
-      if (commandChar && statusChar) {
-        // Set up status monitoring
-        statusChar.monitor((error, characteristic) => {
-          if (error) {
-            console.error('Monitoring error:', error);
-            return;
-          }
-          if (characteristic?.value) {
-            const data = atob(characteristic.value);
-            console.log(`Status from ${device.name}:`, data);
-            try {
-              const status = JSON.parse(data);
-              updatePodStatus(device.id, status);
-            } catch (e) {
-              console.error('Parse error:', e);
-            }
-          }
-        });
-        
-        // Extract device ID from name
-        const deviceIdMatch = device.name?.match(/WorkoutDevice_(\d+)/);
-        const deviceId = deviceIdMatch ? parseInt(deviceIdMatch[1]) : pods.length + 1;
-        
-        const sportsPod: SportsPod = {
-          id: deviceId,
-          name: device.name || `Sports Pod ${deviceId}`,
-          device,
-          connected: true,
-          commandCharacteristic: commandChar,
-          statusCharacteristic: statusChar,
-          workoutState: 0, // IDLE
-        };
-        
-        setPods(prev => {
-          const existing = prev.find(d => d.device.id === device.id);
-          if (existing) {
-            return prev.map(d => d.device.id === device.id ? sportsPod : d);
-          } else {
-            return [...prev, sportsPod];
-          }
-        });
-        
-        setConnectedCount(prev => prev + 1);
-        
-        // Request device status
-        await sendCommand(commandChar, { type: 'get_workout_status' });
-        
-        console.log(`Sports Pod ${device.name} ready`);
-        
-      } else {
-        console.error('Required characteristics not found');
-        await connectedDevice.cancelConnection();
-      }
-      
-    } catch (error) {
-      console.error(`Connection error to ${device.name}:`, error);
-      Alert.alert('Connection Error', `Failed to connect to ${device.name}: ${error}`);
-    }
-    
-    // Don't set isScanning to false here - let the timeout handle it
-    // This allows scanning to continue for more devices
   };
 
   const sendCommand = async (characteristic: Characteristic, command: any) => {
@@ -381,46 +482,164 @@ export default function App() {
   };
 
   // Sports App Workout Functions
-  const startWorkout = async (workoutType: string = 'Basic Workout') => {
-    if (pods.length === 0) {
-      Alert.alert('No Sports Pods', 'Please connect some pods before starting a workout.');
+  const startWorkout = async (workoutType: string = 'Reactive Training') => {
+    const connectedPods = pods.filter(p => p.connected);
+    if (connectedPods.length === 0) {
+      Alert.alert('No Connected Pods', 'Please connect some pods before starting a workout.');
       return;
     }
+
+    // Check pod requirements for specific game modes
+    if (gameSettings.mode === 'memory' || gameSettings.mode === 'cascade') {
+      if (connectedPods.length < 3) {
+        Alert.alert('Not Enough Pods', `${gameSettings.mode} mode requires at least 3 connected pods.`);
+        return;
+      }
+    } else if (gameSettings.mode === 'competitive' || gameSettings.mode === 'colorMatch') {
+      if (connectedPods.length < 2) {
+        Alert.alert('Not Enough Pods', `${gameSettings.mode} mode requires at least 2 connected pods.`);
+        return;
+      }
+    }
+
+    // Clear any existing timeouts
+    if (currentTimeout) {
+      clearTimeout(currentTimeout);
+      setCurrentTimeout(null);
+    }
+
+    // Reset processing flag
+    processingResultRef.current = false;
+
+    // Start workout with selected game mode
+    const gameTypeMap = {
+      reactive: 'Reactive Training',
+      memory: 'Memory Game',
+      competitive: 'Competitive Mode',
+      cascade: 'Cascade Challenge',
+      colorMatch: 'Color Match'
+    };
 
     setWorkoutSession({
       isActive: true,
       startTime: Date.now(),
       duration: 0,
-      type: workoutType,
-      phase: 'warmup',
+      type: gameTypeMap[gameSettings.mode] || workoutType,
+      phase: 'active',
       totalCalories: 0,
     });
 
-    // Send start command to all pods
+    // Reset all reactive training stats when starting new workout
+    // Build deterministic activation sequence so each pod is used before repeats
+    const podIds = connectedPods.map(p=>p.id);
+    const totalRounds = gameSettings.rounds;
+    const sequence: number[] = [];
+    while (sequence.length < totalRounds && podIds.length > 0) {
+      // Shuffle a copy of podIds for the next cycle
+      const shuffled = [...podIds].sort(()=>Math.random()-0.5);
+      for (const id of shuffled) {
+        if (sequence.length < totalRounds) sequence.push(id);
+      }
+    }
+    console.log('Generated activation sequence:', sequence);
+
+    setReactiveTraining({
+      isActive: true,
+      round: 0, // Will become 1 when first round starts
+      totalRounds: totalRounds,
+      currentTargetId: undefined,
+      successCount: 0,
+      missedCount: 0,
+      averageReactionTime: 0,
+      lastReactionTime: undefined,
+      totalReactionTime: 0,
+      startTime: Date.now(),
+      sequence,
+    });
+
+    // Start reactive training on all pods
+    console.log(`Starting reactive training on ${pods.length} pods`);
     for (const pod of pods) {
       if (pod.connected && pod.commandCharacteristic) {
+        console.log(`Sending start_reactive to pod ${pod.id} (${pod.name})`);
         await sendCommand(pod.commandCharacteristic, {
           type: 'workout_command',
-          action: 'start'
+          action: 'start_reactive'
         });
+      } else {
+        console.log(`Pod ${pod.id} not ready - connected: ${pod.connected}, hasCharacteristic: ${!!pod.commandCharacteristic}`);
       }
     }
 
-    // Start warmup phase
-    setTimeout(() => {
-      setWorkoutPhase('active');
-    }, 30000); // 30 second warmup
+    console.log('Workout started, reactive training state set');
+    
+    // Initialize specific game mode
+    switch (gameSettings.mode) {
+      case 'memory':
+        await startMemoryGame();
+        break;
+      case 'competitive':
+        await startCompetitiveGame();
+        break;
+      case 'cascade':
+        await startCascadeGame();
+        break;
+      default:
+        // For reactive and colorMatch, use normal activation
+        break;
+    }
   };
 
   const stopWorkout = async () => {
-    setWorkoutSession(prev => ({ ...prev, isActive: false }));
+    // Clear any active timeouts
+    if (currentTimeout) {
+      clearTimeout(currentTimeout);
+      setCurrentTimeout(null);
+    }
 
-    // Send stop command to all pods
+    // Reset processing flag
+    processingResultRef.current = false;
+
+    // Stop workout but keep reactive training stats visible
+    setWorkoutSession(prev => ({ ...prev, isActive: false }));
+    setReactiveTraining(prev => ({ ...prev, isActive: false, currentTargetId: undefined }));
+
+    // Send stop reactive training to all pods
     for (const pod of pods) {
       if (pod.connected && pod.commandCharacteristic) {
         await sendCommand(pod.commandCharacteristic, {
           type: 'workout_command',
-          action: 'stop'
+          action: 'stop_reactive'
+        });
+      }
+    }
+  };
+
+  const enableDebugMode = async () => {
+    setDebugMode(true);
+    console.log('Debug mode enabled - piezo sensors will light up LEDs');
+    
+    // Send debug mode command to all pods
+    for (const pod of pods) {
+      if (pod.connected && pod.commandCharacteristic) {
+        await sendCommand(pod.commandCharacteristic, {
+          type: 'workout_command',
+          action: 'enable_debug'
+        });
+      }
+    }
+  };
+
+  const disableDebugMode = async () => {
+    setDebugMode(false);
+    console.log('Debug mode disabled');
+    
+    // Send stop debug mode command to all pods
+    for (const pod of pods) {
+      if (pod.connected && pod.commandCharacteristic) {
+        await sendCommand(pod.commandCharacteristic, {
+          type: 'workout_command',
+          action: 'disable_debug'
         });
       }
     }
@@ -494,101 +713,523 @@ export default function App() {
     }
   };
 
-  // Reactive Training Functions
-  const startReactiveTraining = async (rounds: number = 10) => {
-    if (pods.length === 0) {
-      Alert.alert('No Pods', 'Connect to at least one sports pod to start reactive training');
-      return;
+  // Debug functions
+  const clearAllTimeouts = () => {
+    console.log('=== clearAllTimeouts called ===');
+    if (currentTimeout) {
+      clearTimeout(currentTimeout);
+      setCurrentTimeout(null);
+      console.log('✅ Cleared active timeout');
+    } else {
+      console.log('ℹ️ No active timeout to clear');
     }
-
-    // Start reactive training mode on all pods
-    for (const pod of pods) {
-      if (pod.connected && pod.commandCharacteristic) {
-        await sendCommand(pod.commandCharacteristic, { 
-          type: 'workout_command', 
-          action: 'start_reactive' 
-        });
-      }
-    }
-
-    setReactiveTraining({
-      isActive: true,
+    
+    // Also ensure reactive training is properly stopped
+    setReactiveTraining(prev => ({
+      ...prev,
+      isActive: false,
       round: 0,
-      totalRounds: rounds,
-      successCount: 0,
-      missedCount: 0,
-      averageReactionTime: 0,
-      totalReactionTime: 0,
-      startTime: Date.now(),
+      currentTargetId: undefined,
+    }));
+    
+    setWorkoutSession(prev => ({
+      ...prev,
+      isActive: false,
+    }));
+    
+    console.log('✅ Reset workout and reactive training states');
+  };
+
+  const debugPodsState = () => {
+    console.log('=== debugPodsState called ===');
+    console.log('Total pods in state:', pods.length);
+    console.log('Pods details:');
+    pods.forEach((pod, index) => {
+      console.log(`  ${index}: pod.id=${pod.id}, device.id=${pod.device.id}, name=${pod.name}, connected=${pod.connected}`);
     });
-
-    // Start the first round
-    setTimeout(() => activateRandomPod(), 2000); // 2 second delay before first activation
+    
+    // Check for duplicates
+    const podIds = pods.map(p => p.id);
+    const deviceIds = pods.map(p => p.device.id);
+    const duplicatePodIds = podIds.filter((id, index) => podIds.indexOf(id) !== index);
+    const duplicateDeviceIds = deviceIds.filter((id, index) => deviceIds.indexOf(id) !== index);
+    
+    if (duplicatePodIds.length > 0) {
+      console.warn('🚨 Duplicate pod.id values found:', duplicatePodIds);
+    }
+    if (duplicateDeviceIds.length > 0) {
+      console.warn('🚨 Duplicate device.id values found:', duplicateDeviceIds);
+    }
+    
+    if (duplicatePodIds.length === 0 && duplicateDeviceIds.length === 0) {
+      console.log('✅ No duplicate IDs found');
+    }
   };
 
-  const stopReactiveTraining = async () => {
-    // Stop reactive training on all pods
-    for (const pod of pods) {
-      if (pod.connected && pod.commandCharacteristic) {
-        await sendCommand(pod.commandCharacteristic, { 
-          type: 'workout_command', 
-          action: 'stop_reactive' 
-        });
-      }
-    }
-
-    setReactiveTraining(prev => ({ ...prev, isActive: false }));
+  const clearDuplicatePods = () => {
+    console.log('=== clearDuplicatePods called ===');
+    setPods(prev => {
+      // Remove duplicates based on device.id (keep the most recent)
+      const uniquePods = prev.filter((pod, index, self) => 
+        index === self.findIndex(p => p.device.id === pod.device.id)
+      );
+      
+      console.log(`Removed ${prev.length - uniquePods.length} duplicate pods`);
+      console.log('Remaining pods:', uniquePods.map(p => ({id: p.id, deviceId: p.device.id, name: p.name})));
+      
+      return uniquePods;
+    });
+    
+    setConnectedCount(pods.filter(p => p.connected).length);
   };
 
-  const activateRandomPod = async () => {
-    if (!reactiveTraining.isActive || reactiveTraining.round >= reactiveTraining.totalRounds) {
-      return;
-    }
-
+  const requestDeviceInfo = async () => {
+    console.log('=== requestDeviceInfo called ===');
     const connectedPods = pods.filter(pod => pod.connected);
-    if (connectedPods.length === 0) return;
-
-    // Deactivate all pods first
+    console.log(`Requesting device info from ${connectedPods.length} connected pods`);
+    
     for (const pod of connectedPods) {
       if (pod.commandCharacteristic) {
+        try {
+          console.log(`Requesting device info from pod ${pod.id} (${pod.name})`);
+          await sendCommand(pod.commandCharacteristic, { 
+            type: 'get_device_info'
+          });
+        } catch (error) {
+          console.error(`Failed to request info from pod ${pod.id}:`, error);
+        }
+      }
+    }
+  };
+
+  const testLEDHardware = async (podId: number) => {
+    console.log(`=== testLEDHardware called for pod ${podId} ===`);
+    const pod = pods.find(p => p.id === podId && p.connected);
+    
+    if (!pod?.commandCharacteristic) {
+      Alert.alert('Error', `Pod ${podId} not found or not connected`);
+      return;
+    }
+
+    try {
+      // Send a direct LED command to test hardware
+      await sendCommand(pod.commandCharacteristic, {
+        type: 'led_command',
+        pattern: 'solid',
+        color: 0x00FF00, // Green
+        duration: 2000
+      });
+      
+      Alert.alert('LED Test', `Sent green LED command to Pod ${podId}. Check if LEDs light up.`);
+    } catch (error) {
+      console.error(`Failed to test LED on pod ${podId}:`, error);
+      Alert.alert('Error', `Failed to test LED on pod ${podId}: ${error}`);
+    }
+  };
+
+  const lightUpAllPods = async () => {
+    console.log('lightUpAllPods: Starting with', pods.length, 'pods');
+    
+    const connectedPods = pods.filter(pod => pod.connected && pod.commandCharacteristic);
+    console.log(`Lighting up ${connectedPods.length} connected pods`);
+    
+    for (const pod of connectedPods) {
+      if (!pod.commandCharacteristic) continue;
+      
+      try {
+        console.log(`Lighting up pod ${pod.id} (${pod.name})`);
+        await sendCommand(pod.commandCharacteristic, { 
+          type: 'workout_command', 
+          action: 'activate_for_tap',
+          timeout: 5000
+        });
+        console.log(`✅ Pod ${pod.id} lit up successfully`);
+      } catch (error) {
+        console.error(`❌ Failed to light up pod ${pod.id}:`, error);
+      }
+    }
+    console.log('lightUpAllPods: Completed');
+  };
+
+  const turnOffAllPods = async () => {
+    console.log('=== turnOffAllPods called ===');
+    console.log('Total pods in array:', pods.length);
+    
+    const connectedPods = pods.filter(pod => pod.connected && pod.commandCharacteristic);
+    console.log(`Turning off ${connectedPods.length} connected pods with command characteristics`);
+    console.log('Connected pods details:', connectedPods.map(p => ({
+      id: p.id, 
+      name: p.name,
+      deviceId: p.device.id
+    })));
+    
+    for (const pod of connectedPods) {
+      if (!pod.commandCharacteristic) continue;
+      
+      try {
+        console.log(`Turning off pod ${pod.id} (${pod.name}) with device.id ${pod.device.id}`);
         await sendCommand(pod.commandCharacteristic, { 
           type: 'workout_command', 
           action: 'deactivate_for_tap' 
         });
+        console.log(`✅ Pod ${pod.id} turned off successfully`);
+      } catch (error) {
+        console.error(`❌ Failed to turn off pod ${pod.id}:`, error);
       }
     }
+    console.log('=== turnOffAllPods completed ===');
+  };
 
-    // Select random pod
-    const randomIndex = Math.floor(Math.random() * connectedPods.length);
-    const targetPod = connectedPods[randomIndex];
-
-    // Activate the target pod
-    if (targetPod.commandCharacteristic) {
-      await sendCommand(targetPod.commandCharacteristic, { 
-        type: 'workout_command', 
-        action: 'activate_for_tap' 
-      });
+  const testIndividualPod = async (podId: number) => {
+    console.log(`=== testIndividualPod called for pod ${podId} ===`);
+    const pod = pods.find(p => p.id === podId && p.connected);
+    
+    if (!pod) {
+      console.log(`Pod ${podId} not found or not connected`);
+      Alert.alert('Error', `Pod ${podId} not found or not connected`);
+      return;
     }
 
-    // Update state
+    if (!pod.commandCharacteristic) {
+      console.log(`Pod ${podId} has no command characteristic`);
+      Alert.alert('Error', `Pod ${podId} has no command characteristic`);
+      return;
+    }
+
+    try {
+      console.log(`Testing pod ${pod.id} (${pod.name})`);
+      // Light up for 2 seconds, then turn off
+      await sendCommand(pod.commandCharacteristic, { 
+        type: 'workout_command', 
+        action: 'activate_for_tap',
+        timeout: 2000  // 2 seconds for individual test
+      });
+      
+      setTimeout(async () => {
+        await sendCommand(pod.commandCharacteristic!, { 
+          type: 'workout_command', 
+          action: 'deactivate_for_tap' 
+        });
+      }, 2000);
+      
+      Alert.alert('Test', `Pod ${pod.id} should light up for 2 seconds`);
+    } catch (error) {
+      console.error(`Failed to test pod ${podId}:`, error);
+      Alert.alert('Error', `Failed to test pod ${podId}: ${error}`);
+    }
+  };
+
+  // ============ GAME MODE FUNCTIONS ============
+  
+  const startMemoryGame = async () => {
+    if (pods.filter(p => p.connected).length < 3) {
+      Alert.alert('Error', 'Need at least 3 connected pods for memory game');
+      return;
+    }
+    
+    const initialSequence = [pods[Math.floor(Math.random() * Math.min(3, pods.length))].id];
+    setMemoryGame({
+      sequence: initialSequence,
+      playerSequence: [],
+      currentStep: 0,
+      showingSequence: true
+    });
+    
+    setGameSettings(prev => ({...prev, mode: 'memory'}));
     setReactiveTraining(prev => ({
       ...prev,
-      round: prev.round + 1,
+      isActive: true,
+      round: 1,
+      totalRounds: gameSettings.rounds
+    }));
+    
+    await showMemorySequence(initialSequence);
+  };
+  
+  const showMemorySequence = async (sequence: number[]) => {
+    console.log('Showing memory sequence:', sequence);
+    
+    for (let i = 0; i < sequence.length; i++) {
+      const podId = sequence[i];
+      const pod = pods.find(p => p.id === podId && p.connected);
+      
+      if (pod?.commandCharacteristic) {
+        // Light up pod with green color for memory sequence
+        await sendCommand(pod.commandCharacteristic, {
+          type: 'workout_command',
+          action: 'activate_for_tap',
+          timeout: 1000,
+          color: '#00FF00' // Green for sequence display
+        });
+        
+        // Wait for pod to turn off before next one
+        await new Promise(resolve => setTimeout(resolve, 1200));
+      }
+    }
+    
+    // Now wait for player input
+    setMemoryGame(prev => ({...prev, showingSequence: false}));
+    Alert.alert('Memory Game', 'Now repeat the sequence by tapping the pods!');
+  };
+  
+  const startCompetitiveGame = async () => {
+    if (pods.filter(p => p.connected).length < 2) {
+      Alert.alert('Error', 'Need at least 2 connected pods for competitive mode');
+      return;
+    }
+    
+    setCompetitiveGame({
+      player1Score: 0,
+      player2Score: 0,
+      currentPlayer: 1,
+      player1Color: '#FF0000', // Red
+      player2Color: '#0000FF'  // Blue
+    });
+    
+    setGameSettings(prev => ({...prev, mode: 'competitive', players: 2}));
+    setReactiveTraining(prev => ({
+      ...prev,
+      isActive: true,
+      round: 1,
+      totalRounds: gameSettings.rounds
+    }));
+    
+    Alert.alert('Competitive Mode', 'Player 1 = Red, Player 2 = Blue\nFirst to tap wins the point!');
+    activateCompetitivePod();
+  };
+  
+  const activateCompetitivePod = async () => {
+    const connectedPods = pods.filter(p => p.connected);
+    if (connectedPods.length === 0) return;
+    
+    const randomPod = connectedPods[Math.floor(Math.random() * connectedPods.length)];
+    
+    if (randomPod.commandCharacteristic) {
+      // Light up with white color for competitive mode
+      await sendCommand(randomPod.commandCharacteristic, {
+        type: 'workout_command',
+        action: 'activate_for_tap',
+        timeout: tapTimeoutMs,
+        color: '#FFFFFF' // White for competitive
+      });
+    }
+  };
+  
+  const startCascadeGame = async () => {
+    if (pods.filter(p => p.connected).length < 3) {
+      Alert.alert('Error', 'Need at least 3 connected pods for cascade mode');
+      return;
+    }
+    
+    setGameSettings(prev => ({...prev, mode: 'cascade'}));
+    setReactiveTraining(prev => ({
+      ...prev,
+      isActive: true,
+      round: 1,
+      totalRounds: gameSettings.rounds
+    }));
+    
+    Alert.alert('Cascade Mode', 'Chase the lights! Hit them in sequence!');
+    activateCascade();
+  };
+  
+  const activateCascade = async () => {
+    const connectedPods = pods.filter(p => p.connected);
+    if (connectedPods.length < 3) return;
+    
+    // Activate 3 pods in sequence with short delays
+    for (let i = 0; i < 3; i++) {
+      const pod = connectedPods[i];
+      if (pod.commandCharacteristic) {
+        setTimeout(async () => {
+          await sendCommand(pod.commandCharacteristic!, {
+            type: 'workout_command',
+            action: 'activate_for_tap',
+            timeout: tapTimeoutMs + 200, // Slightly longer for cascade
+            color: '#FF8000' // Orange for cascade
+          });
+        }, i * 300); // 300ms delay between each pod
+      }
+    }
+  };
+
+  const activateRandomPod = async () => {
+    console.log('=== activateRandomPod called ===');
+    
+    // Check if we're already processing a result
+    if (processingResultRef.current) {
+      console.log('Skipping activation - already processing a result');
+      return;
+    }
+    
+    // Get current reactive training state at the time of execution
+    const currentReactiveTraining = reactiveTraining;
+    console.log('reactiveTraining.isActive:', currentReactiveTraining.isActive);
+    console.log('reactiveTraining.round:', currentReactiveTraining.round);
+    console.log('reactiveTraining.totalRounds:', currentReactiveTraining.totalRounds);
+    console.log('Current game mode:', gameSettings.mode);
+    
+    // Dispatch to appropriate game mode
+    switch (gameSettings.mode) {
+      case 'memory':
+        if (memoryGame.showingSequence) return; // Don't interrupt sequence display
+        return activateMemoryMode();
+      case 'competitive':
+        return activateCompetitivePod();
+      case 'cascade':
+        return activateCascade();
+      case 'colorMatch':
+        return activateColorMatch();
+      default:
+        return activateReactiveMode();
+    }
+  };
+  
+  const activateMemoryMode = async () => {
+    // Memory game logic is handled separately through showMemorySequence
+    console.log('Memory mode - waiting for player input');
+  };
+  
+  const activateColorMatch = async () => {
+    const connectedPods = pods.filter(p => p.connected);
+    if (connectedPods.length === 0) return;
+    
+    const colors = ['#FF0000', '#00FF00', '#0000FF', '#FFFF00']; // Red, Green, Blue, Yellow
+    const targetColor = colors[Math.floor(Math.random() * colors.length)];
+    
+    // Light up 2-3 pods with different colors, only one correct
+    const podsToLight = connectedPods.slice(0, Math.min(3, connectedPods.length));
+    
+    for (let i = 0; i < podsToLight.length; i++) {
+      const pod = podsToLight[i];
+      const color = i === 0 ? targetColor : colors[(colors.indexOf(targetColor) + i) % colors.length];
+      
+      if (pod.commandCharacteristic) {
+        await sendCommand(pod.commandCharacteristic, {
+          type: 'workout_command',
+          action: 'activate_for_tap',
+          timeout: tapTimeoutMs,
+          color: color
+        });
+      }
+    }
+    
+    Alert.alert('Color Match', `Only hit the ${getColorName(targetColor)} pod!`);
+  };
+  
+  const getColorName = (hex: string): string => {
+    const colorMap: {[key: string]: string} = {
+      '#FF0000': 'red',
+      '#00FF00': 'green',
+      '#0000FF': 'blue',
+      '#FFFF00': 'yellow'
+    };
+    return colorMap[hex] || 'unknown';
+  };
+  
+  const activateReactiveMode = async () => {
+    // Original reactive training logic
+    const currentReactiveTraining = reactiveTraining;
+    console.log('Checking condition: round > totalRounds =', reactiveTraining.round > reactiveTraining.totalRounds);
+    
+    if (!currentReactiveTraining.isActive || currentReactiveTraining.round > currentReactiveTraining.totalRounds) {
+      console.log('Exiting early - inactive or rounds complete');
+      console.log('isActive:', currentReactiveTraining.isActive);
+      console.log('round > totalRounds:', currentReactiveTraining.round > currentReactiveTraining.totalRounds);
+      return;
+    }
+
+    const connectedPods = pods.filter(pod => pod.connected);
+    console.log('Connected pods count:', connectedPods.length);
+    if (connectedPods.length === 0) {
+      console.log('No connected pods found');
+      return;
+    }
+
+    // Determine target via pre-generated sequence to prevent duplicate immediate picks
+    let targetPod: SportsPod | undefined;
+    const roundIndex = reactiveTraining.round - 1; // Convert 1-based round to 0-based index
+    if (reactiveTraining.sequence && reactiveTraining.sequence.length > 0 && roundIndex >= 0) {
+      const targetId = reactiveTraining.sequence[roundIndex];
+      console.log(`Round ${reactiveTraining.round}: Using sequence[${roundIndex}] = pod ${targetId}`);
+      targetPod = connectedPods.find(p=>p.id === targetId);
+      // Fallback if pod not found (disconnected) -> pick first connected
+      if (!targetPod) {
+        console.warn('Planned target pod missing (disconnected). Falling back to first connected.');
+        targetPod = connectedPods[0];
+      }
+    } else {
+      // Legacy random fallback
+      console.log('Using random fallback for pod selection');
+      const randomIndex = Math.floor(Math.random() * connectedPods.length);
+      targetPod = connectedPods[randomIndex];
+    }
+    if (!targetPod) {
+      console.log('No target pod resolved. Aborting activation.');
+      return;
+    }
+
+    console.log(`Starting Round ${reactiveTraining.round}: Activating pod ${targetPod.id} (${targetPod.name})`);
+
+    // Update state to show which pod is the target and increment round to current active round
+    setReactiveTraining(prev => ({
+      ...prev,
       currentTargetId: targetPod.id,
+      round: prev.round + 1, // Increment to current round number (1-based)
     }));
 
-    // Set timeout for next round (3 seconds for tap + 1 second delay)
-    setTimeout(() => {
-      if (reactiveTraining.isActive && reactiveTraining.round < reactiveTraining.totalRounds) {
-        activateRandomPod();
-      } else if (reactiveTraining.round >= reactiveTraining.totalRounds) {
-        finishReactiveTraining();
+    // Set up a safety fallback timeout in case ESP32 doesn't respond
+    // This should be slightly longer than the actual tap timeout
+    const fallbackTimeout = setTimeout(() => {
+      console.log('Safety fallback timeout - ESP32 may not have responded');
+      if (!processingResultRef.current) {
+        console.log('No result received from ESP32 - checking if workout still active');
+        // Only continue if workout is still active
+        if (reactiveTraining.isActive && reactiveTraining.round < reactiveTraining.totalRounds) {
+          console.log('Scheduling next round from fallback...');
+          const nextTimeout = setTimeout(() => {
+            activateRandomPod();
+          }, roundDelayMs); // Configurable delay between rounds
+          setCurrentTimeout(nextTimeout);
+        } else {
+          console.log('Workout no longer active, not scheduling next round');
+        }
+      } else {
+        console.log('ESP32 result already processed, just ensuring next round continues');
       }
-    }, 4000);
+    }, tapTimeoutMs + 200); // Tap timeout + 200ms buffer
+
+    setCurrentTimeout(fallbackTimeout);
+
+    // Activate the target pod (this will light it up for exactly 1 second)
+    if (targetPod.commandCharacteristic) {
+      try {
+        await sendCommand(targetPod.commandCharacteristic, { 
+          type: 'workout_command', 
+          action: 'activate_for_tap',
+          timeout: tapTimeoutMs  // Send configurable timeout
+        });
+        console.log(`Sent activate_for_tap command to pod ${targetPod.id} with ${tapTimeoutMs}ms timeout`);
+      } catch (error) {
+        console.error(`Failed to activate pod ${targetPod.id}:`, error);
+        // If sending command fails, clear timeout and try next round after delay
+        clearTimeout(fallbackTimeout);
+        setCurrentTimeout(null);
+        const retryTimeout = setTimeout(() => activateRandomPod(), roundDelayMs); // Configurable delay between rounds
+        setCurrentTimeout(retryTimeout);
+      }
+    } else {
+      console.error(`No command characteristic for pod ${targetPod.id}`);
+      // If no characteristic, clear timeout and try next round after delay
+      clearTimeout(fallbackTimeout);
+      setCurrentTimeout(null);
+      const retryTimeout = setTimeout(() => activateRandomPod(), roundDelayMs); // Configurable delay between rounds
+      setCurrentTimeout(retryTimeout);
+    }
   };
 
   const finishReactiveTraining = async () => {
-    await stopReactiveTraining();
+    await stopWorkout();
     
     const accuracy = reactiveTraining.successCount + reactiveTraining.missedCount > 0 
       ? (reactiveTraining.successCount / (reactiveTraining.successCount + reactiveTraining.missedCount)) * 100 
@@ -647,19 +1288,310 @@ export default function App() {
         <Text style={styles.subtitle}>
           {connectedCount} pod{connectedCount !== 1 ? 's' : ''} connected
         </Text>
+        
+        {/* Simple Navigation Tabs */}
+        <View style={styles.navigationTabs}>
+          <TouchableOpacity
+            style={[styles.navTab, currentScreen === 'connection' && styles.navTabActive]}
+            onPress={() => setCurrentScreen('connection')}
+          >
+            <Text style={[styles.navTabText, currentScreen === 'connection' && styles.navTabTextActive]}>
+              🔗 Pods
+            </Text>
+          </TouchableOpacity>
+          
+          <TouchableOpacity
+            style={[styles.navTab, currentScreen === 'gameSelection' && styles.navTabActive]}
+            onPress={() => setCurrentScreen('gameSelection')}
+          >
+            <Text style={[styles.navTabText, currentScreen === 'gameSelection' && styles.navTabTextActive]}>
+              🎮 Games
+            </Text>
+          </TouchableOpacity>
+          
+          <TouchableOpacity
+            style={[styles.navTab, currentScreen === 'debug' && styles.navTabActive]}
+            onPress={() => setCurrentScreen('debug')}
+          >
+            <Text style={[styles.navTabText, currentScreen === 'debug' && styles.navTabTextActive]}>
+              🔧 Debug
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.navTab, currentScreen === 'settings' && styles.navTabActive]}
+            onPress={() => setCurrentScreen('settings')}
+          >
+            <Text style={[styles.navTabText, currentScreen === 'settings' && styles.navTabTextActive]}>
+              ⚙️ Settings
+            </Text>
+          </TouchableOpacity>
+        </View>
       </View>
 
+      {/* Main Scrollable Content */}
+      <ScrollView style={styles.mainContent} showsVerticalScrollIndicator={false}>
+
       {/* Workout Session Status */}
-      {workoutSession.isActive && (
-        <View style={styles.workoutBanner}>
-          <Text style={styles.workoutType}>{workoutSession.type}</Text>
-          <Text style={styles.workoutTime}>{formatTime(workoutSession.duration)}</Text>
-          <Text style={styles.workoutPhase}>Phase: {workoutSession.phase}</Text>
-          <Text style={styles.workoutCalories}>🔥 {workoutSession.totalCalories} calories</Text>
+      {(workoutSession.isActive || reactiveTraining.round > 0) && (
+        <View style={[styles.workoutBanner, !workoutSession.isActive && styles.completedWorkoutBanner]}>
+          <Text style={styles.workoutType}>
+            {workoutSession.isActive ? workoutSession.type : 'Last Workout Results'}
+          </Text>
+          {workoutSession.isActive && (
+            <Text style={styles.workoutTime}>{formatTime(workoutSession.duration)}</Text>
+          )}
+          {(() => {
+            const displayedRound = workoutSession.isActive && reactiveTraining.round <= reactiveTraining.totalRounds
+              ? reactiveTraining.round
+              : reactiveTraining.totalRounds;
+            return (
+              <Text style={styles.workoutPhase}>
+                {workoutSession.isActive
+                  ? `Round: ${displayedRound}/${reactiveTraining.totalRounds}`
+                  : `Completed: ${reactiveTraining.totalRounds}/${reactiveTraining.totalRounds}`}
+              </Text>
+            );
+          })()}
+          <Text style={styles.workoutCalories}>🎯 {reactiveTraining.successCount} hits, {reactiveTraining.missedCount} missed</Text>
+          {reactiveTraining.averageReactionTime > 0 && (
+            <Text style={styles.workoutCalories}>⚡ Avg: {reactiveTraining.averageReactionTime}ms</Text>
+          )}
         </View>
       )}
 
-      {/* Control Panel */}
+      {/* Debug Mode Status - Show on 'debug' screen */}
+      {currentScreen === 'debug' && debugMode && (
+        <View style={styles.debugBanner}>
+          <Text style={styles.debugText}>🔧 DEBUG MODE: Tap any piezo sensor to test</Text>
+        </View>
+      )}
+
+      {/* Game Mode Selection - Show on 'gameSelection' screen */}
+      {currentScreen === 'gameSelection' && !workoutSession.isActive && (
+        <View style={styles.gameModeSection}>
+          <Text style={styles.sectionTitle}>🎮 Game Modes</Text>
+          <View style={styles.gameModeGrid}>
+            <TouchableOpacity
+              style={[styles.gameModeButton, gameSettings.mode === 'reactive' && styles.gameModeActive]}
+              onPress={() => setGameSettings(prev => ({...prev, mode: 'reactive'}))}
+            >
+              <Text style={styles.gameModeIcon}>⚡</Text>
+              <Text style={styles.gameModeText}>Reactive</Text>
+            </TouchableOpacity>
+            
+            <TouchableOpacity
+              style={[
+                styles.gameModeButton, 
+                gameSettings.mode === 'memory' && styles.gameModeActive,
+                pods.filter(p => p.connected).length < 3 && styles.gameModeDisabled
+              ]}
+              onPress={() => setGameSettings(prev => ({...prev, mode: 'memory'}))}
+              disabled={pods.filter(p => p.connected).length < 3}
+            >
+              <Text style={styles.gameModeIcon}>🧠</Text>
+              <Text style={styles.gameModeText}>Memory</Text>
+              {pods.filter(p => p.connected).length < 3 && (
+                <Text style={styles.gameModeRequirement}>Needs 3+ pods</Text>
+              )}
+            </TouchableOpacity>
+            
+            <TouchableOpacity
+              style={[
+                styles.gameModeButton, 
+                gameSettings.mode === 'competitive' && styles.gameModeActive,
+                pods.filter(p => p.connected).length < 2 && styles.gameModeDisabled
+              ]}
+              onPress={() => setGameSettings(prev => ({...prev, mode: 'competitive'}))}
+              disabled={pods.filter(p => p.connected).length < 2}
+            >
+              <Text style={styles.gameModeIcon}>🏆</Text>
+              <Text style={styles.gameModeText}>2-Player</Text>
+              {pods.filter(p => p.connected).length < 2 && (
+                <Text style={styles.gameModeRequirement}>Needs 2+ pods</Text>
+              )}
+            </TouchableOpacity>
+            
+            <TouchableOpacity
+              style={[
+                styles.gameModeButton, 
+                gameSettings.mode === 'cascade' && styles.gameModeActive,
+                pods.filter(p => p.connected).length < 3 && styles.gameModeDisabled
+              ]}
+              onPress={() => setGameSettings(prev => ({...prev, mode: 'cascade'}))}
+              disabled={pods.filter(p => p.connected).length < 3}
+            >
+              <Text style={styles.gameModeIcon}>🌊</Text>
+              <Text style={styles.gameModeText}>Cascade</Text>
+              {pods.filter(p => p.connected).length < 3 && (
+                <Text style={styles.gameModeRequirement}>Needs 3+ pods</Text>
+              )}
+            </TouchableOpacity>
+            
+            <TouchableOpacity
+              style={[
+                styles.gameModeButton, 
+                gameSettings.mode === 'colorMatch' && styles.gameModeActive,
+                pods.filter(p => p.connected).length < 2 && styles.gameModeDisabled
+              ]}
+              onPress={() => setGameSettings(prev => ({...prev, mode: 'colorMatch'}))}
+              disabled={pods.filter(p => p.connected).length < 2}
+            >
+              <Text style={styles.gameModeIcon}>🎨</Text>
+              <Text style={styles.gameModeText}>Colors</Text>
+              {pods.filter(p => p.connected).length < 2 && (
+                <Text style={styles.gameModeRequirement}>Needs 2+ pods</Text>
+              )}
+            </TouchableOpacity>
+          </View>
+          
+          <Text style={styles.gameModeDescription}>
+            {gameSettings.mode === 'reactive' && 'Hit the pod as fast as possible!'}
+            {gameSettings.mode === 'memory' && 'Remember and repeat the sequence'}
+            {gameSettings.mode === 'competitive' && 'Red vs Blue - first to tap wins!'}
+            {gameSettings.mode === 'cascade' && 'Chase the lights in sequence'}
+            {gameSettings.mode === 'colorMatch' && 'Only hit the correct color!'}
+          </Text>
+          
+          {/* Game Requirements Status */}
+          <View style={styles.statusSection}>
+            <Text style={styles.statusTitle}>📊 Status</Text>
+            <Text style={styles.statusText}>
+              Connected Pods: {pods.filter(p => p.connected).length} / {pods.length}
+            </Text>
+            {pods.length === 0 && (
+              <Text style={styles.statusWarning}>
+                ⚠️ No pods found. Tap "Find Pods" to scan for devices.
+              </Text>
+            )}
+            {pods.length > 0 && pods.filter(p => p.connected).length === 0 && (
+              <Text style={styles.statusWarning}>
+                ⚠️ No pods connected. Check if devices are powered on.
+              </Text>
+            )}
+            {pods.filter(p => p.connected).length > 0 && (
+              <Text style={styles.statusSuccess}>
+                ✅ Ready to start {gameSettings.mode} mode!
+              </Text>
+            )}
+          </View>
+        </View>
+      )}
+      </ScrollView>
+
+      {/* Sports Pods Grid - Show on 'connection' screen */}
+      {currentScreen === 'connection' && (
+        <ScrollView style={styles.podsList}>
+          <Text style={styles.sectionTitle}>Your Sports Pods</Text>
+          
+          {pods.length === 0 ? (
+            <View style={styles.noPods}>
+              <Text style={styles.noPodsIcon}>🏃‍♂️</Text>
+              <Text style={styles.noPodsText}>No sports pods connected</Text>
+              <Text style={styles.noPodsSubtext}>Tap "Find Pods" to discover nearby devices</Text>
+            </View>
+          ) : (
+            <View style={styles.podsGrid}>
+              {pods.map((pod) => (
+                <View key={`pod-${pod.id}-${pod.device.id}`} style={styles.podCard}>
+                  <View style={styles.podHeader}>
+                    <Text style={styles.podName}>{pod.name}</Text>
+                    <View style={styles.podStatus}>
+                      <View style={[styles.statusDot, { 
+                        backgroundColor: pod.connected ? '#4CAF50' : '#F44336' 
+                      }]} />
+                    </View>
+                  </View>
+                  
+                  <View style={styles.podStats}>
+                    <Text style={styles.podStat}>
+                      {getBatteryIcon(pod.batteryLevel)} {pod.batteryLevel || '--'}%
+                    </Text>
+                    <Text style={styles.podStat}>
+                      {getWorkoutStateText(pod.workoutState)}
+                    </Text>
+                    {pod.calories && (
+                      <Text style={styles.podStat}>
+                        🔥 {pod.calories} cal
+                      </Text>
+                    )}
+                  </View>
+
+                  <TouchableOpacity
+                    style={styles.disconnectButton}
+                    onPress={() => disconnectPod(pod.id)}
+                  >
+                    <Text style={styles.disconnectButtonText}>Disconnect</Text>
+                  </TouchableOpacity>
+                </View>
+              ))}
+            </View>
+          )}
+
+          {/* Quick Actions */}
+          {pods.length > 0 && (
+            <View style={styles.quickActions}>
+              <Text style={styles.sectionTitle}>Quick Actions</Text>
+              <View style={styles.actionButtons}>
+                <TouchableOpacity
+                  style={[styles.actionButton, styles.refreshButton]}
+                  onPress={refreshPods}
+                >
+                  <Text style={styles.actionButtonText}>� Refresh</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.actionButton, styles.disconnectAllButton]}
+                  onPress={disconnectAll}
+                >
+                  <Text style={styles.actionButtonText}>❌ Disconnect All</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          )}
+
+          {/* Workout Stats - Move inside scrollview when active */}
+          {workoutSession.isActive && (
+            <View style={styles.reactiveSection}>
+              <Text style={styles.sectionTitle}>🎯 Workout Stats</Text>
+              
+              <View style={styles.reactiveStats}>
+                <View style={styles.statBox}>
+                  <Text style={styles.statNumber}>{
+                    workoutSession.isActive && reactiveTraining.round <= reactiveTraining.totalRounds
+                      ? reactiveTraining.round
+                      : reactiveTraining.totalRounds
+                  }</Text>
+                  <Text style={styles.statLabel}>Round</Text>
+                </View>
+                <View style={styles.statBox}>
+                  <Text style={styles.statNumber}>{reactiveTraining.successCount}</Text>
+                  <Text style={styles.statLabel}>Success</Text>
+                </View>
+                <View style={styles.statBox}>
+                  <Text style={styles.statNumber}>{reactiveTraining.missedCount}</Text>
+                  <Text style={styles.statLabel}>Missed</Text>
+                </View>
+                <View style={styles.statBox}>
+                  <Text style={styles.statNumber}>{reactiveTraining.averageReactionTime}</Text>
+                  <Text style={styles.statLabel}>Avg (ms)</Text>
+                </View>
+              </View>
+              
+              {reactiveTraining.lastReactionTime && (
+                <Text style={styles.lastReaction}>
+                  Last: {reactiveTraining.lastReactionTime}ms
+                </Text>
+              )}
+              
+              <Text style={styles.reactiveDescription}>
+                Tap the flashing pod as fast as you can!
+              </Text>
+            </View>
+          )}
+        </ScrollView>
+      )}
+
+      {/* Control Panel - Fixed at bottom */}
       <View style={styles.controlPanel}>
         <TouchableOpacity
           style={[styles.button, isScanning && styles.buttonDisabled]}
@@ -673,11 +1605,13 @@ export default function App() {
 
         {!workoutSession.isActive ? (
           <TouchableOpacity
-            style={[styles.button, styles.startButton, pods.length === 0 && styles.buttonDisabled]}
+            style={[styles.button, styles.startButton, pods.filter(p => p.connected).length === 0 && styles.buttonDisabled]}
             onPress={() => startWorkout()}
-            disabled={pods.length === 0}
+            disabled={pods.filter(p => p.connected).length === 0}
           >
-            <Text style={styles.buttonText}>🚀 Start Workout</Text>
+            <Text style={styles.buttonText}>
+              {pods.filter(p => p.connected).length === 0 ? 'Connect Pods First' : '🚀 Start Workout'}
+            </Text>
           </TouchableOpacity>
         ) : (
           <TouchableOpacity
@@ -690,169 +1624,125 @@ export default function App() {
 
         <TouchableOpacity
           style={[styles.button, styles.syncButton]}
-          onPress={sendSyncPattern}
-          disabled={pods.length === 0}
+          onPress={activateRandomPod}
+          disabled={pods.length === 0 || !reactiveTraining.isActive}
         >
-          <Text style={styles.buttonText}>✨ Sync</Text>
+          <Text style={styles.buttonText}>🎯 Test Pod</Text>
         </TouchableOpacity>
+
+        {/* Debug controls - show on 'debug' screen */}
+        {currentScreen === 'debug' && (
+          <>
+            {!debugMode ? (
+              <TouchableOpacity
+                style={[styles.button, styles.debugButton, pods.length === 0 && styles.buttonDisabled]}
+                onPress={enableDebugMode}
+                disabled={pods.length === 0}
+              >
+                <Text style={styles.buttonText}>🔧 Debug Piezo</Text>
+              </TouchableOpacity>
+            ) : (
+              <TouchableOpacity
+                style={[styles.button, styles.stopButton]}
+                onPress={disableDebugMode}
+              >
+                <Text style={styles.buttonText}>🔧 Stop Debug</Text>
+              </TouchableOpacity>
+            )}
+          </>
+        )}
       </View>
 
-      {/* Reactive Training Controls */}
-      <View style={styles.reactiveSection}>
-        <Text style={styles.sectionTitle}>⚡ Reactive Training</Text>
-        
-        {!reactiveTraining.isActive ? (
-          <View style={styles.reactiveSetup}>
-            <TouchableOpacity
-              style={[styles.button, styles.reactiveButton, pods.length === 0 && styles.buttonDisabled]}
-              onPress={() => startReactiveTraining(10)}
-              disabled={pods.length === 0 || workoutSession.isActive}
-            >
-              <Text style={styles.buttonText}>🎯 Start Reactive Training</Text>
-            </TouchableOpacity>
-            <Text style={styles.reactiveDescription}>
-              Tap the flashing pod as fast as you can!
+      {/* Settings Screen */}
+      {currentScreen === 'settings' && (
+        <ScrollView style={styles.podsList}>
+          <Text style={styles.sectionTitle}>⚙️ Game Settings</Text>
+          
+          {/* Difficulty Presets */}
+          <View style={styles.settingsSection}>
+            <Text style={styles.settingsSubtitle}>Difficulty Level</Text>
+            <Text style={styles.settingsDescription}>
+              Choose a preset that adjusts reaction time, delays, and round count
+            </Text>
+            
+            <View style={styles.difficultyGrid}>
+              {Object.entries(difficultySettings).map(([level, settings]) => (
+                <TouchableOpacity
+                  key={level}
+                  style={[
+                    styles.difficultyButton,
+                    gameSettings.difficulty === level && styles.difficultyButtonActive
+                  ]}
+                  onPress={() => applyDifficultyPreset(level as 'easy' | 'medium' | 'hard' | 'expert')}
+                >
+                  <Text style={[
+                    styles.difficultyButtonText,
+                    gameSettings.difficulty === level && styles.difficultyButtonTextActive
+                  ]}>
+                    {level.charAt(0).toUpperCase() + level.slice(1)}
+                  </Text>
+                  <Text style={styles.difficultyDetails}>
+                    {settings.timeout}ms • {settings.rounds} rounds
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+          </View>
+
+          {/* Manual Settings */}
+          <View style={styles.settingsSection}>
+            <Text style={styles.settingsSubtitle}>Manual Configuration</Text>
+            <Text style={styles.settingsDescription}>
+              Fine-tune individual settings (sent dynamically via BLE)
+            </Text>
+            
+            <View style={styles.settingRow}>
+              <Text style={styles.settingLabel}>Reaction Time</Text>
+              <Text style={styles.settingValue}>{tapTimeoutMs}ms</Text>
+            </View>
+            
+            <View style={styles.settingRow}>
+              <Text style={styles.settingLabel}>Round Delay</Text>
+              <Text style={styles.settingValue}>{roundDelayMs}ms</Text>
+            </View>
+            
+            <View style={styles.settingRow}>
+              <Text style={styles.settingLabel}>Total Rounds</Text>
+              <Text style={styles.settingValue}>{gameSettings.rounds}</Text>
+            </View>
+          </View>
+
+          {/* Info Section */}
+          <View style={styles.settingsSection}>
+            <Text style={styles.settingsSubtitle}>ℹ️ How It Works</Text>
+            <Text style={styles.settingsDescription}>
+              • Settings are sent to pods via Bluetooth{'\n'}
+              • No firmware upload needed for timing changes{'\n'}
+              • Changes take effect immediately{'\n'}
+              • Hardware thresholds remain in firmware for safety
             </Text>
           </View>
-        ) : (
-          <View style={styles.reactiveActive}>
-            <View style={styles.reactiveStats}>
-              <View style={styles.statBox}>
-                <Text style={styles.statNumber}>{reactiveTraining.round}</Text>
-                <Text style={styles.statLabel}>Round</Text>
-              </View>
-              <View style={styles.statBox}>
-                <Text style={styles.statNumber}>{reactiveTraining.successCount}</Text>
-                <Text style={styles.statLabel}>Success</Text>
-              </View>
-              <View style={styles.statBox}>
-                <Text style={styles.statNumber}>{reactiveTraining.missedCount}</Text>
-                <Text style={styles.statLabel}>Missed</Text>
-              </View>
-              <View style={styles.statBox}>
-                <Text style={styles.statNumber}>{reactiveTraining.averageReactionTime}</Text>
-                <Text style={styles.statLabel}>Avg (ms)</Text>
-              </View>
-            </View>
-            
-            {reactiveTraining.lastReactionTime && (
-              <Text style={styles.lastReaction}>
-                Last: {reactiveTraining.lastReactionTime}ms
-              </Text>
-            )}
-            
-            <TouchableOpacity
-              style={[styles.button, styles.stopButton]}
-              onPress={stopReactiveTraining}
-            >
-              <Text style={styles.buttonText}>⏹️ Stop Training</Text>
-            </TouchableOpacity>
-          </View>
-        )}
-      </View>
-
-      {/* Workout Phase Controls */}
-      {workoutSession.isActive && (
-        <View style={styles.phaseControls}>
-          <Text style={styles.phaseTitle}>Workout Phases</Text>
-          <View style={styles.phaseButtons}>
-            <TouchableOpacity
-              style={[styles.phaseButton, workoutSession.phase === 'warmup' && styles.activePhase]}
-              onPress={() => setWorkoutPhase('warmup')}
-            >
-              <Text style={styles.phaseButtonText}>🔥 Warm-up</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={[styles.phaseButton, workoutSession.phase === 'active' && styles.activePhase]}
-              onPress={() => setWorkoutPhase('active')}
-            >
-              <Text style={styles.phaseButtonText}>💪 Active</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={[styles.phaseButton, workoutSession.phase === 'rest' && styles.activePhase]}
-              onPress={() => setWorkoutPhase('rest')}
-            >
-              <Text style={styles.phaseButtonText}>😌 Rest</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={[styles.phaseButton, workoutSession.phase === 'cooldown' && styles.activePhase]}
-              onPress={() => setWorkoutPhase('cooldown')}
-            >
-              <Text style={styles.phaseButtonText}>🧘 Cool-down</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
+        </ScrollView>
       )}
 
-      {/* Sports Pods Grid */}
-      <ScrollView style={styles.podsList}>
-        <Text style={styles.sectionTitle}>Your Sports Pods</Text>
-        
-        {pods.length === 0 ? (
-          <View style={styles.noPods}>
-            <Text style={styles.noPodsIcon}>🏃‍♂️</Text>
-            <Text style={styles.noPodsText}>No sports pods connected</Text>
-            <Text style={styles.noPodsSubtext}>Tap "Find Pods" to discover nearby devices</Text>
-          </View>
-        ) : (
-          <View style={styles.podsGrid}>
-            {pods.map((pod) => (
-              <View key={pod.device.id} style={styles.podCard}>
-                <View style={styles.podHeader}>
-                  <Text style={styles.podName}>{pod.name}</Text>
-                  <View style={styles.podStatus}>
-                    <View style={[styles.statusDot, { 
-                      backgroundColor: pod.connected ? '#4CAF50' : '#F44336' 
-                    }]} />
-                  </View>
-                </View>
-                
-                <View style={styles.podStats}>
-                  <Text style={styles.podStat}>
-                    {getBatteryIcon(pod.batteryLevel)} {pod.batteryLevel || '--'}%
-                  </Text>
-                  <Text style={styles.podStat}>
-                    {getWorkoutStateText(pod.workoutState)}
-                  </Text>
-                  {pod.calories && (
-                    <Text style={styles.podStat}>
-                      🔥 {pod.calories} cal
-                    </Text>
-                  )}
-                </View>
-
-                <TouchableOpacity
-                  style={styles.disconnectButton}
-                  onPress={() => disconnectPod(pod.id)}
-                >
-                  <Text style={styles.disconnectButtonText}>Disconnect</Text>
-                </TouchableOpacity>
-              </View>
-            ))}
-          </View>
-        )}
-
-        {/* Quick Actions */}
-        {pods.length > 0 && (
-          <View style={styles.quickActions}>
-            <Text style={styles.sectionTitle}>Quick Actions</Text>
-            <View style={styles.actionButtons}>
-              <TouchableOpacity
-                style={[styles.actionButton, styles.refreshButton]}
-                onPress={refreshPods}
-              >
-                <Text style={styles.actionButtonText}>🔄 Refresh</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.actionButton, styles.disconnectAllButton]}
-                onPress={disconnectAll}
-              >
-                <Text style={styles.actionButtonText}>❌ Disconnect All</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        )}
-      </ScrollView>
+      {/* Simplified Debug Panel - Fixed at bottom - Show on 'debug' screen */}
+      {currentScreen === 'debug' && pods.length > 0 && (
+        <View style={styles.debugPanel}>
+          <TouchableOpacity
+            style={[styles.debugPanelButton, styles.lightUpButton]}
+            onPress={lightUpAllPods}
+          >
+            <Text style={styles.debugPanelText}>💡 Light LEDs</Text>
+          </TouchableOpacity>
+          
+          <TouchableOpacity
+            style={[styles.debugPanelButton, styles.turnOffButton]}
+            onPress={turnOffAllPods}
+          >
+            <Text style={styles.debugPanelText}>🌑 Turn Off LEDs</Text>
+          </TouchableOpacity>
+        </View>
+      )}
     </SafeAreaView>
   );
 }
@@ -861,6 +1751,9 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: '#0f0f1a',
+  },
+  mainContent: {
+    flex: 1,
   },
   header: {
     backgroundColor: '#1a1a2e',
@@ -877,7 +1770,7 @@ const styles = StyleSheet.create({
   },
   subtitle: {
     fontSize: 16,
-    color: '#16213e',
+    color: '#a8a8a8',
     opacity: 0.9,
   },
   
@@ -886,6 +1779,19 @@ const styles = StyleSheet.create({
     backgroundColor: '#e94560',
     padding: 20,
     alignItems: 'center',
+  },
+  completedWorkoutBanner: {
+    backgroundColor: '#4CAF50', // Green for completed workouts
+  },
+  debugBanner: {
+    backgroundColor: '#9C27B0',
+    padding: 15,
+    alignItems: 'center',
+  },
+  debugText: {
+    fontSize: 16,
+    fontWeight: 'bold',
+    color: 'white',
   },
   workoutType: {
     fontSize: 18,
@@ -913,8 +1819,11 @@ const styles = StyleSheet.create({
   controlPanel: {
     flexDirection: 'row',
     justifyContent: 'space-around',
-    padding: 20,
+    padding: 15,
     backgroundColor: '#16213e',
+    borderTopWidth: 1,
+    borderTopColor: '#e94560',
+    minHeight: 80,
   },
   button: {
     backgroundColor: '#0f3460',
@@ -936,6 +1845,9 @@ const styles = StyleSheet.create({
   },
   syncButton: {
     backgroundColor: '#FF9800',
+  },
+  debugButton: {
+    backgroundColor: '#9C27B0',
   },
   buttonText: {
     color: 'white',
@@ -980,7 +1892,8 @@ const styles = StyleSheet.create({
 
   // Pods List
   podsList: {
-    flex: 1,
+    flexGrow: 1,
+    maxHeight: 400, // Limit the height so it doesn't take all space
     backgroundColor: '#0f0f1a',
     padding: 20,
   },
@@ -1115,7 +2028,7 @@ const styles = StyleSheet.create({
     marginBottom: 10,
   },
   reactiveDescription: {
-    color: '#16213e',
+    color: '#a8a8a8',
     textAlign: 'center',
     fontSize: 14,
     opacity: 0.8,
@@ -1151,5 +2064,268 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: 'bold',
     marginBottom: 15,
+  },
+  // Debug section styles
+  debugSection: {
+    backgroundColor: '#1a1a2e',
+    margin: 10,
+    borderRadius: 12,
+    padding: 15,
+    borderWidth: 1,
+    borderColor: '#333',
+  },
+  sectionSubtitle: {
+    fontSize: 16,
+    fontWeight: 'bold',
+    color: '#ffffff',
+    marginBottom: 10,
+    textAlign: 'center',
+  },
+  debugControls: {
+    flexDirection: 'row',
+    justifyContent: 'space-around',
+    marginBottom: 15,
+  },
+  debugControlButton: {
+    flex: 1,
+    margin: 5,
+    paddingVertical: 12,
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  lightUpButton: {
+    backgroundColor: '#4CAF50',
+  },
+  turnOffButton: {
+    backgroundColor: '#F44336',
+  },
+  debugControlText: {
+    color: '#ffffff',
+    fontSize: 14,
+    fontWeight: 'bold',
+  },
+  individualTests: {
+    marginTop: 10,
+  },
+  individualTestButtons: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+  },
+  individualTestButton: {
+    backgroundColor: '#3b82f6',
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    margin: 4,
+    borderRadius: 6,
+    minWidth: 70,
+    alignItems: 'center',
+  },
+  individualTestText: {
+    color: '#ffffff',
+    fontSize: 12,
+    fontWeight: 'bold',
+  },
+  
+  // Debug Panel Styles (Fixed at bottom)
+  debugPanel: {
+    flexDirection: 'row',
+    backgroundColor: '#1a1a2e',
+    paddingHorizontal: 20,
+    paddingVertical: 10,
+    borderTopWidth: 1,
+    borderTopColor: '#333',
+  },
+  debugPanelButton: {
+    flex: 1,
+    paddingVertical: 12,
+    marginHorizontal: 5,
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  debugPanelText: {
+    color: '#ffffff',
+    fontSize: 14,
+    fontWeight: 'bold',
+  },
+  
+  // Game Mode Selection
+  gameModeSection: {
+    margin: 20,
+    padding: 20,
+    backgroundColor: '#1a1a2e',
+    borderRadius: 12,
+  },
+  gameModeGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    marginVertical: 15,
+  },
+  gameModeButton: {
+    width: '48%',
+    aspectRatio: 1,
+    backgroundColor: '#16213e',
+    borderRadius: 12,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginBottom: 10,
+    borderWidth: 2,
+    borderColor: 'transparent',
+  },
+  gameModeActive: {
+    backgroundColor: '#e94560',
+    borderColor: '#ffffff',
+  },
+  gameModeDisabled: {
+    backgroundColor: '#333333',
+    opacity: 0.6,
+  },
+  gameModeIcon: {
+    fontSize: 30,
+    marginBottom: 8,
+  },
+  gameModeText: {
+    color: '#ffffff',
+    fontSize: 14,
+    fontWeight: 'bold',
+    textAlign: 'center',
+  },
+  gameModeRequirement: {
+    color: '#ff6b6b',
+    fontSize: 10,
+    textAlign: 'center',
+    marginTop: 2,
+  },
+  gameModeDescription: {
+    color: '#a8a8a8',
+    fontSize: 14,
+    textAlign: 'center',
+    fontStyle: 'italic',
+    marginTop: 10,
+  },
+  statusSection: {
+    backgroundColor: '#f8f9fa',
+    borderRadius: 12,
+    padding: 15,
+    marginTop: 15,
+    borderWidth: 1,
+    borderColor: '#e9ecef',
+  },
+  statusTitle: {
+    fontSize: 16,
+    fontWeight: 'bold',
+    color: '#ffffff',
+    marginBottom: 8,
+  },
+  statusText: {
+    fontSize: 14,
+    color: '#a8a8a8',
+    marginBottom: 5,
+  },
+  statusWarning: {
+    fontSize: 14,
+    color: '#e74c3c',
+    fontWeight: '500',
+  },
+  statusSuccess: {
+    fontSize: 14,
+    color: '#27ae60',
+    fontWeight: '500',
+  },
+
+  // Navigation Styles
+  navigationTabs: {
+    flexDirection: 'row',
+    justifyContent: 'space-around',
+    marginTop: 15,
+    paddingHorizontal: 10,
+  },
+  navTab: {
+    backgroundColor: 'transparent',
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: 20,
+    minWidth: 50,
+    alignItems: 'center',
+  },
+  navTabActive: {
+    backgroundColor: '#e94560',
+  },
+  navTabText: {
+    color: '#a8a8a8',
+    fontSize: 11,
+    fontWeight: 'bold',
+  },
+  navTabTextActive: {
+    color: 'white',
+  },
+  // Settings screen styles
+  settingsSection: {
+    marginVertical: 15,
+    padding: 15,
+    backgroundColor: '#1a1a2e',
+    borderRadius: 10,
+  },
+  settingsSubtitle: {
+    color: 'white',
+    fontSize: 18,
+    fontWeight: 'bold',
+    marginBottom: 8,
+  },
+  settingsDescription: {
+    color: '#a8a8a8',
+    fontSize: 14,
+    marginBottom: 15,
+    lineHeight: 20,
+  },
+  difficultyGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  difficultyButton: {
+    flex: 1,
+    minWidth: '45%',
+    padding: 15,
+    backgroundColor: '#16213e',
+    borderRadius: 8,
+    borderWidth: 2,
+    borderColor: '#253a5e',
+    alignItems: 'center',
+  },
+  difficultyButtonActive: {
+    backgroundColor: '#e94560',
+    borderColor: '#ff6b85',
+  },
+  difficultyButtonText: {
+    color: 'white',
+    fontSize: 16,
+    fontWeight: 'bold',
+    marginBottom: 4,
+  },
+  difficultyButtonTextActive: {
+    color: 'white',
+  },
+  difficultyDetails: {
+    color: '#a8a8a8',
+    fontSize: 12,
+  },
+  settingRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#253a5e',
+  },
+  settingLabel: {
+    color: 'white',
+    fontSize: 16,
+  },
+  settingValue: {
+    color: '#e94560',
+    fontSize: 16,
+    fontWeight: 'bold',
   },
 });
